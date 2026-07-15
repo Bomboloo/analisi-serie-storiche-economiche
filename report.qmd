@@ -1,0 +1,888 @@
+---
+title: "Modelli Statistici per Dati Economici"
+subtitle: "Tasso ipotecario, prezzi delle case e reddito reale negli Stati Uniti"
+author: "Daniele Carollo (2166008) - Riccardo Pati (2163807)"
+date: "2026-05-31"
+format:
+  pdf:
+    toc: true
+    number-sections: true
+    geometry:
+      - top=30mm
+      - left=22mm
+      - right=22mm
+    include-in-header:
+      text: |
+        \usepackage{booktabs}
+        \usepackage{amsmath}
+        \usepackage{makecell}
+        \usepackage{caption}
+        \usepackage{placeins}
+        \let\oldtoc\tableofcontents
+        \renewcommand{\tableofcontents}{\oldtoc\newpage\mbox{}\thispagestyle{empty}}
+editor: visual
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE, warning = FALSE, message = FALSE,
+  fig.align = "center", dpi = 300
+)
+library(urca)      # test di radice unitaria e cointegrazione di Johansen
+library(vars)      # modelli VAR, IRF, FEVD, causalità di Granger
+library(dynlm)     # regressioni dinamiche (ECM, DOLS)
+library(forecast)  # ARIMA/ARIMAX e previsioni
+library(ggplot2)
+library(tidyr)
+library(zoo)
+library(scales)
+library(knitr)
+
+# La libreria MTS (funzione tfm1) viene richiamata via namespace (MTS::tfm1)
+# per NON mascherare vars::VAR con MTS::VAR.
+
+# Metriche di errore (sostituiscono il pacchetto Metrics, non installato)
+mse <- function(obs, pred) mean((obs - pred)^2)
+mae <- function(obs, pred) mean(abs(obs - pred))
+```
+
+# Introduzione
+
+In questo elaborato si analizzano congiuntamente tre serie storiche trimestrali dell'economia statunitense, scaricate dal database FRED della Federal Reserve Bank di St. Louis e allineate alla frequenza trimestrale sul periodo 1975 Q1 – 2025 Q4:
+
+- Tasso ipotecario (MORTGAGE30US): rappresenta il tasso medio sui mutui a tasso fisso trentennali. È la principale misura del costo del credito immobiliare per le famiglie ed è strettamente legato alla trasmissione della politica monetaria: variazioni dei tassi di riferimento si riflettono sul costo dei mutui, condizionando la domanda di abitazioni.
+
+- Prezzo delle case (USSTHPI – All-Transactions House Price Index): è l'indice dei prezzi delle abitazioni statunitensi. Sintetizza la dinamica del mercato immobiliare ed è una determinante fondamentale della ricchezza delle famiglie e dell'attività di costruzione.
+
+- Reddito reale (DPIC96 – Real Disposable Personal Income): misura il reddito disponibile delle famiglie al netto dell'inflazione. Costituisce il fondamentale dal lato della domanda, poiché rappresenta la capacità di spesa e di indebitamento del settore privato.
+
+Le tre serie delineano il nucleo del nesso tra finanza immobiliare, mercato delle abitazioni e reddito. Esse sono legate da relazioni di feedback rilevanti: un aumento del reddito reale sostiene la domanda di abitazioni e quindi i prezzi; la dinamica dei prezzi e del reddito condiziona la domanda di credito e, di riflesso, il tasso ipotecario; quest'ultimo, a sua volta, retroagisce sull'accessibilità degli immobili. È ragionevole attendersi che il reddito si comporti come la variabile più esogena (guidata da fondamentali macroeconomici di lungo periodo), mentre il tasso ipotecario sia la variabile più endogena e reattiva, che recepisce gli impulsi provenienti dal reddito e dal mercato immobiliare.
+
+# Dati
+
+Le serie sono state scaricate tramite l'API `fredr` e salvate in un unico file (`dati_report.xlsx`); qui vengono ricaricate per garantire la riproducibilità senza necessità di una chiave API.
+
+```{r}
+dati <- readxl::read_xlsx("../data/dati_report.xlsx")
+Serie <- ts(dati, start = c(1975, 1), frequency = 4)
+colnames(Serie) <- c("Tasso", "Prezzo", "Reddito")
+tail(Serie)
+```
+
+Si lavora sui logaritmi delle serie, trasformazione standard per dati macroeconomici a trend esponenziale: essa linearizza i trend, stabilizza la varianza e, in differenza prima, restituisce i tassi di crescita trimestrali approssimati. Il campione viene suddiviso in un insieme di stima (fino al 2019 Q4, pre-Covid) e in un insieme di verifica (dal 2020 Q1), riservato alla valutazione predittiva.
+
+```{r}
+Log.serie <- log(Serie)
+l_tasso  <- Log.serie[, 1]
+l_prezzo <- Log.serie[, 2]
+l_redd   <- Log.serie[, 3]
+
+stima <- window(Log.serie, end = c(2019, 4))
+test  <- window(Log.serie, start = c(2020, 1))
+```
+
+# Analisi esplorativa
+
+```{r, fig.width=9, fig.height=6.5, fig.cap="Serie storiche dei livelli: tasso ipotecario, indice dei prezzi delle case, reddito reale disponibile."}
+plot.ts(Serie, main = "Serie storiche (livelli)")
+```
+
+Le tre serie mostrano comportamenti molto diversi. Il tasso ipotecario non presenta un trend crescente: parte dai livelli a doppia cifra degli anni '80, segue una lunga tendenza decrescente fino ai minimi post-2008 e risale bruscamente nel 2022-2023, configurando un profilo tipicamente non stazionario ma senza drift. Prezzo delle case e reddito reale esibiscono invece un chiaro trend crescente di lungo periodo, con i prezzi che mostrano la dinamica più marcata e la nota correzione in corrispondenza della crisi finanziaria del 2007-2009.
+
+```{r, fig.width=9, fig.height=6.5, fig.cap="Serie storiche in scala logaritmica."}
+plot.ts(Log.serie, main = "Serie storiche (logaritmi)")
+```
+
+La trasformazione logaritmica conferma la presenza di tendenze di lungo periodo nei prezzi e nel reddito e l'assenza di un trend crescente nel tasso. Tutte e tre le serie appaiono comunque non stazionarie, ipotesi da verificare formalmente con i correlogrammi e i test di radice unitaria.
+
+## Correlogrammi
+
+```{r, fig.width=8, fig.height=9, fig.cap="Funzioni di autocorrelazione globale (ACF) e parziale (PACF) delle serie in logaritmo."}
+par(mfrow = c(3, 2))
+for (i in 1:3) {
+  acf(Log.serie[, i],  main = colnames(Log.serie)[i])
+  pacf(Log.serie[, i], main = colnames(Log.serie)[i])
+}
+par(mfrow = c(1, 1))
+```
+
+Le funzioni di autocorrelazione globale decrescono molto lentamente per tutte e tre le serie, mentre le funzioni di autocorrelazione parziale presentano un picco netto al primo ritardo: è il pattern caratteristico di processi con radice unitaria, che giustifica il ricorso al test di Dickey-Fuller aumentato.
+
+## Test di Dickey-Fuller Aumentato (ADF)
+
+Si adotta la procedura sequenziale *top-down*: si parte dal modello più generale (con trend e costante) e, se le componenti deterministiche non risultano significative, si passa a specificazioni progressivamente più parsimoniose (solo drift, poi nessun termine). Il livello di significatività è $5\%$ e i ritardi sono selezionati con il criterio BIC. Il modello di riferimento è: $$\Delta y_{t} = \alpha + \gamma\,t + \delta\, y_{t-1} + \sum_{j=1}^{p}\beta_j\,\Delta y_{t-j} + \varepsilon_t$$
+
+### Tasso ipotecario
+
+```{r}
+test_tasso_trend <- ur.df(l_tasso, type = "trend", selectlags = "BIC", lags = 4)
+summary(test_tasso_trend)
+```
+
+Dal primo passo:
+
+- **tau3** $= -2.515$, maggiore del valore critico al $5\%$ ($-3.43$): non si rifiuta l'ipotesi nulla di radice unitaria.
+- **phi2** $= 2.145 < 4.75$: non si rifiuta la nullità congiunta di drift, trend e coefficiente autoregressivo.
+- **phi3** $= 3.171 < 6.49$: il trend deterministico non è significativo.
+
+Eliminato il trend, si procede con il solo drift.
+
+```{r}
+test_tasso_drift <- ur.df(l_tasso, type = "drift", selectlags = "BIC", lags = 4)
+summary(test_tasso_drift)
+```
+
+- **tau2** $= -1.420 > -2.88$: non si rifiuta la radice unitaria.
+- **phi1** $= 1.053 < 4.63$: il drift non è significativo.
+
+Si testa quindi la specificazione senza termini deterministici.
+
+```{r}
+test_tasso_none <- ur.df(l_tasso, type = "none", selectlags = "BIC", lags = 4)
+summary(test_tasso_none)
+```
+
+- **tau1** $= -0.601 > -1.95$: non si rifiuta la radice unitaria.
+
+Avendo percorso l'intera strategia senza mai rifiutare $H_0$, si conclude che il tasso ipotecario (in logaritmo) segue un random walk puro: è $I(1)$ e va reso stazionario in differenza prima. Questo è coerente con l'assenza di trend osservata nel grafico.
+
+### Prezzo delle case
+
+```{r}
+test_prezzo_trend <- ur.df(l_prezzo, type = "trend", selectlags = "BIC", lags = 4)
+summary(test_prezzo_trend)
+```
+
+Per i prezzi il risultato è diverso e interessante:
+
+- **tau3** $= -4.04 < -3.43$: si rifiuterebbe l'ipotesi di radice unitaria.
+- **phi2** $= 7.10 > 4.75$ e **phi3** $= 8.35 > 6.49$: drift e trend deterministico risultano congiuntamente significativi.
+
+Formalmente il test suggerirebbe una serie trend-stazionaria. Tuttavia, data la nota scarsa potenza del test ADF in campioni limitati e con la presenza di shock strutturali (crisi finanziaria del 2007-2009) e la chiara tendenza crescente della serie, è prassi consolidata in letteratura trattare i prezzi delle case come $I(1)$ insieme alle altre variabili, così da poter condurre un'analisi di cointegrazione coerente. Si procede pertanto verificando la stazionarietà della differenza prima.
+
+### Reddito reale
+
+```{r}
+test_redd_trend <- ur.df(l_redd, type = "trend", selectlags = "BIC", lags = 4)
+summary(test_redd_trend)
+```
+
+- **tau3** $= -2.375 > -3.43$: non si rifiuta la radice unitaria.
+- **phi2** $= 11.38 > 4.75$; **phi3** $= 3.23 < 6.49$: il trend deterministico non è significativo.
+
+```{r}
+test_redd_drift <- ur.df(l_redd, type = "drift", selectlags = "BIC", lags = 4)
+summary(test_redd_drift)
+```
+
+- **tau2** $= -1.095 > -2.88$: non si rifiuta la radice unitaria.
+- **phi1** $= 14.14 > 4.63$: il drift è significativo.
+
+Essendo significativo phi1 e non rifiutata la radice unitaria (tau2), il reddito reale in logaritmo presenta una radice unitaria compatibile con un drift: è $I(1)$.
+
+## Analisi delle differenze prime
+
+Per confermare l'ordine di integrazione si applica il test ADF alle differenze prime.
+
+```{r}
+summary(ur.df(diff(l_tasso),  type = "drift", lags = 4, selectlags = "BIC"))
+```
+
+```{r}
+summary(ur.df(diff(l_prezzo), type = "drift", lags = 4, selectlags = "BIC"))
+```
+
+```{r}
+summary(ur.df(diff(l_redd),   type = "drift", lags = 4, selectlags = "BIC"))
+```
+
+I test sulle differenze prime mostrano statistiche $\tau_2$ sistematicamente inferiori ai valori critici al $5\%$ (p-value prossimi a zero): si rifiuta l'ipotesi di radice unitaria per tutte le serie differenziate. Si conclude che tasso, prezzo e reddito sono tutti integrati di ordine 1, $I(1)$. Condividendo lo stesso ordine di integrazione, è lecito procedere con l'analisi di cointegrazione.
+
+# Cointegrazione e modello VECM
+
+Avendo verificato che le tre serie sono $I(1)$, si indaga l'esistenza di relazioni di equilibrio di lungo periodo tramite la procedura di Johansen. Con tre serie il rango di cointegrazione può valere al massimo due; se esiste almeno un vettore di cointegrazione, ha senso stimare un modello a correzione dell'errore (VECM).
+
+## Test di Johansen
+
+```{r}
+lag_select <- VARselect(stima, lag.max = 8, type = "both")
+lag_select$selection
+K_opt <- lag_select$selection["SC(n)"]
+```
+
+I criteri di informazione divergono (AIC, HQ e FPE indicano 4 ritardi, SC ne indica 2). Si privilegia il criterio SC (BIC), più parsimonioso e consistente in campioni limitati: si adotta $K = 2$. Poiché le serie in livello esibiscono tendenze di lungo periodo, si specifica la presenza di un trend lineare nei dati.
+
+```{r}
+vecm_jo <- ca.jo(stima, type = "trace", ecdet = "trend", K = K_opt, spec = "longrun")
+summary(vecm_jo)
+```
+
+Test della traccia (verifica sequenziale):
+
+- $H_0: r = 0 \rightarrow$ statistica $49.48 > 42.44$: si rifiuta.
+- $H_0: r \leq 1 \rightarrow$ statistica $21.41 < 25.32$: non si rifiuta.
+- $H_0: r \leq 2 \rightarrow$ statistica $3.01 < 12.25$: non si rifiuta.
+
+```{r}
+vecm_eigen <- ca.jo(stima, type = "eigen", ecdet = "trend", K = K_opt, spec = "longrun")
+summary(vecm_eigen)
+```
+
+Test dell'autovalore massimo:
+
+- $H_0: r = 0 \rightarrow$ statistica $28.07 > 25.54$: si rifiuta.
+- $H_0: r \leq 1 \rightarrow$ statistica $18.39 < 18.96$: non si rifiuta.
+- $H_0: r \leq 2 \rightarrow$ statistica $3.01 < 12.25$: non si rifiuta.
+
+```{r, fig.width=10, fig.height=5, fig.cap="Residui e correlogrammi del VAR ausiliario sottostante al test di Johansen."}
+plotres(vecm_jo)
+```
+
+Entrambi i test indicano concordemente un rango di cointegrazione $r = 1$: esiste un'unica relazione di equilibrio di lungo periodo che lega le tre variabili. Esse condividono dunque un trend stocastico comune che le mantiene legate nel lungo termine, pur ammettendo deviazioni transitorie di breve periodo. I residui del VAR ausiliario appaiono coerenti con un processo white noise, segno che la dinamica media del sistema è ben catturata.
+
+## Vettore di cointegrazione e velocità di aggiustamento
+
+Si stima il VECM ristretto con rango $r = 1$ e si normalizza il vettore di cointegrazione sul tasso ipotecario.
+
+```{r}
+vecm_rls <- cajorls(vecm_jo, r = 1)
+round(vecm_rls$beta, 3)
+```
+
+La relazione di equilibrio di lungo periodo, normalizzata sul tasso, è: $$\ln(\text{Tasso}) = 1.606\,\ln(\text{Prezzo}) - 3.866\,\ln(\text{Reddito}) + 0.004\,t$$
+
+I segni sono economicamente sensati. L'elasticità positiva rispetto ai prezzi ($+1.606$) indica che fasi di forte rivalutazione immobiliare si accompagnano, nel lungo periodo, a tassi ipotecari più elevati: la pressione della domanda di credito sul mercato dei mutui spinge i tassi al rialzo. L'elasticità negativa e marcata rispetto al reddito ($-3.866$) riflette il fatto che un reddito reale più elevato è associato a condizioni finanziarie più distese e a tassi più contenuti.
+
+```{r}
+alpha <- vecm_rls$rlm$coefficients[grep("ect", rownames(vecm_rls$rlm$coefficients)), ]
+round(alpha, 4)
+```
+
+```{r}
+asum <- summary(vecm_rls$rlm)
+sapply(asum, function(eq) round(eq$coefficients["ect1", "Pr(>|t|)"], 5))
+```
+
+I coefficienti di aggiustamento $\alpha$ raccontano quale variabile si fa carico del riequilibrio. Solo il coefficiente del tasso ipotecario è statisticamente significativo ($\alpha_{\text{Tasso}} = -0.161$) e presenta il segno negativo atteso: quando il sistema si trova sopra l'equilibrio, il tasso si riduce per riassorbire lo squilibrio, correggendo circa il $16\%$ della deviazione ad ogni trimestre. I coefficienti di prezzo e reddito non sono significativi: tali variabili si comportano come debolmente esogene, ovvero spingono il sistema senza adattarsi agli scostamenti. Il tasso ipotecario emerge dunque come la variabile endogena del sistema, risultato che si rivelerà centrale nella valutazione predittiva.
+
+## Verifica di robustezza: Engle-Granger e DOLS
+
+A complemento dell'approccio di Johansen si stima la relazione di lungo periodo anche con il metodo a due stadi di Engle-Granger, normalizzando sul tasso.
+
+```{r}
+# Si lavora sul solo insieme di stima, coerentemente con Johansen e il VECM
+l_tasso_s  <- stima[, "Tasso"]
+l_prezzo_s <- stima[, "Prezzo"]
+l_redd_s   <- stima[, "Reddito"]
+
+ols_tasso <- lm(l_tasso_s ~ l_prezzo_s + l_redd_s)
+summary(ols_tasso)
+```
+
+```{r}
+res_tasso <- ts(residuals(ols_tasso), start = start(stima), frequency = 4)
+summary(ur.df(res_tasso, type = "none", lags = 0))
+```
+
+I segni dei coefficienti OLS ($+1.45$ sul prezzo, $-3.09$ sul reddito) sono coerenti con il vettore di Johansen. Il test ADF sui residui statici fornisce $\tau_1 = -3.62$, nettamente inferiore al valore critico al $5\%$ ($-1.95$): si rifiuta la radice unitaria nei residui, confermando la cointegrazione delle serie.
+
+```{r, fig.width=8, fig.height=7, fig.cap="Residui della regressione statica di Engle-Granger e relativi correlogrammi."}
+par(mfrow = c(3, 1))
+plot.ts(res_tasso, main = "Residui OLS (Engle-Granger)", lwd = 1.2)
+abline(h = 0, col = "red", lty = 2)
+acf(res_tasso,  lag.max = 60, main = "ACF residui OLS")
+pacf(res_tasso, lag.max = 60, main = "PACF residui OLS")
+par(mfrow = c(1, 1))
+```
+
+```{r}
+ECM_eg <- dynlm(d(l_tasso_s) ~ d(l_prezzo_s) + d(l_redd_s) + L(res_tasso))
+summary(ECM_eg)
+```
+
+Il modello a correzione dell'errore costruito sui residui statici conferma il meccanismo: il termine di correzione $\text{ECT}_{t-1}$ è negativo e altamente significativo ($-0.152$), in piena coerenza con il coefficiente $\alpha$ del VECM. Le differenze prime contemporanee di prezzo e reddito non sono invece significative, segnalando che la relazione tra le variabili è prevalentemente di lungo periodo piuttosto che di breve.
+
+Poiché i residui statici presentano autocorrelazione (visibile nei correlogrammi), i t-test OLS non sono pienamente affidabili. Si stima quindi una OLS dinamica (DOLS), che aggiunge leads e lags delle differenze dei regressori per correggere l'endogeneità e l'autocorrelazione.
+
+```{r}
+popt <- ceiling((1/3) * (length(l_tasso_s))^(1/3))
+dols <- dynlm(l_tasso_s ~ l_prezzo_s + l_redd_s +
+                L(d(l_prezzo_s), -popt:popt) + L(d(l_redd_s), -popt:popt))
+summary(dols)
+```
+
+```{r}
+dres <- ts(residuals(dols), start = start(stima), frequency = 4)
+summary(ur.df(dres, type = "none", lags = 0))
+```
+
+```{r}
+ect_dols <- residuals(dols)
+ECM_dols <- dynlm(d(l_tasso_s) ~ d(l_prezzo_s) + d(l_redd_s) + L(ect_dols))
+round(summary(ECM_dols)$coefficients["L(ect_dols)", ], 4)
+```
+
+La DOLS conferma stime di lungo periodo coerenti ($+1.50$ sul prezzo, $-3.18$ sul reddito) e residui stazionari. Anche l'ECM basato sui residui DOLS mostra un termine di correzione negativo e significativo ($-0.099$), benché più contenuto. Le tre metodologie, Johansen, Engle-Granger e DOLS, convergono dunque verso la stessa conclusione :esiste una sola relazione di cointegrazione e il tasso ipotecario è la variabile che riassorbe gli squilibri di lungo periodo.
+
+# Modelli VAR
+
+Si estende ora l'analisi multivariata con modelli VAR stimati sulle differenze logaritimiche (tassi di crescita), che si è verificato essere stazionarie. I VAR catturano le interdipendenze dinamiche di breve periodo senza imporre a priori una struttura causale.
+
+Per le analisi di risposta all'impulso (IRF) e di scomposizione della varianza (FEVD) è necessario ordinare le variabili secondo la decomposizione di Cholesky. L'ordinamento prescelto, Reddito → Prezzo → Tasso, riflette la struttura economica e i risultati del VECM: il reddito è la variabile più esogena (determinata da fondamentali macroeconomici); il prezzo delle case occupa la posizione intermedia (risente del reddito e delle condizioni finanziarie); il tasso ipotecario è collocato per ultimo, essendo la variabile più reattiva e l'unica che corregge gli squilibri di lungo periodo.
+
+```{r}
+dati_diff <- diff(stima)[, c("Reddito", "Prezzo", "Tasso")]
+lag_select_var <- VARselect(dati_diff, lag.max = 8, type = "const")
+lag_select_var$selection
+```
+
+Si include una costante per tener conto del possibile drift nelle differenze. I criteri di informazione sono in conflitto: AIC, HQ e FPE indicano $p = 3$, mentre SC suggerisce $p = 1$. Si stimano e si confrontano entrambe le specificazioni, partendo dalla più parsimoniosa.
+
+## Stima del modello VAR(1)
+
+```{r}
+fit_var <- vars::VAR(dati_diff, p = 1, type = "const")
+summary(fit_var)
+```
+
+Stabilità. Le radici del polinomio caratteristico ($0.663$, $0.221$, $0.178$) sono tutte in modulo inferiori a $1$: il VAR(1) è stazionario e stabile.
+
+Equazione del Reddito ($R^2 = 0.087$). Risultano significativi il ritardo del prezzo ($+0.125$) e il proprio ritardo con segno negativo ($-0.235$), quest'ultimo riconducibile a un meccanismo di ritorno verso la media nei tassi di crescita del reddito. Il tasso non è significativo.
+
+Equazione del Prezzo ($R^2 = 0.381$). La dinamica dei prezzi è dominata dalla propria inerzia (coefficiente autoregressivo $+0.621$): nel breve periodo i prezzi seguono una traiettoria largamente autonoma, non influenzata né dal tasso né dal reddito.
+
+Equazione del Tasso (\$R\^2 = 0.106\$). Il proprio ritardo ($+0.233$) indica persistenza; il ritardo dei prezzi ($+1.029$) è il coefficiente più rilevante, coerente con l'idea che la pressione della domanda immobiliare si trasmetta ai tassi; la costante negativa riflette la tendenza decrescente di lungo periodo dei tassi nel campione.
+
+Correlazione dei residui. La matrice di correlazione contemporanea evidenzia un legame negativo moderato tra gli shock di tasso e prezzo ($-0.31$), mentre le correlazioni con il reddito sono trascurabili. Ciò giustifica l'ordinamento di Cholesky scelto: gli shock al reddito sono quasi ortogonali agli altri, mentre il legame tasso-prezzo richiede un ordinamento esplicito per isolare gli shock "puri".
+
+```{r, fig.width=9, fig.height=6, fig.cap="Residui del modello VAR(1)."}
+res_var <- resid(fit_var)
+plot.ts(res_var, main = "Residui VAR(1)")
+```
+
+```{r, fig.width=8, fig.height=8, fig.cap="ACF e PACF dei residui del VAR(1) per equazione."}
+par(mfrow = c(3, 2))
+for (i in 1:3) {
+  acf(res_var[, i],  main = paste("ACF residui -", colnames(res_var)[i]))
+  pacf(res_var[, i], main = paste("PACF residui -", colnames(res_var)[i]))
+}
+par(mfrow = c(1, 1))
+```
+
+## Diagnostica del VAR(1)
+
+```{r}
+lb_test <- function(res) {
+  m <- matrix(NA, 2, ncol(res))
+  colnames(m) <- colnames(res); rownames(m) <- c("r", "r^2")
+  for (i in 1:ncol(res)) {
+    m[1, i] <- Box.test(res[, i],   lag = 12, type = "Ljung")$p.value
+    m[2, i] <- Box.test(res[, i]^2, lag = 12, type = "Ljung")$p.value
+  }
+  round(m, 4)
+}
+lb_test(res_var)
+```
+
+Il test di Ljung-Box (prima riga: autocorrelazione; seconda riga: effetti ARCH sui residui al quadrato) evidenzia un problema localizzato nell' equazione del prezzo, che presenta sia autocorrelazione seriale residua (p $= 0.0013$) sia eteroschedasticità (p $= 0.0002$). Le equazioni di tasso e reddito risultano invece ben specificate. Ciò suggerisce di aumentare l'ordine del modello per catturare la dinamica residua dei prezzi.
+
+## Stima del modello VAR(3)
+
+Seguendo l'indicazione di AIC, HQ e FPE, si stima un VAR(3).
+
+```{r}
+fit_var3 <- vars::VAR(dati_diff, p = 3, type = "const")
+summary(fit_var3)
+```
+
+Stabilità. Tutte le radici sono in modulo inferiori a $1$: il sistema è stabile.
+
+Capacità esplicativa. L'inclusione di ritardi aggiuntivi migliora l'adattamento: $R^2 = 0.489$ per il prezzo (era $0.381$), $0.184$ per il tasso (era $0.106$) e $0.105$ per il reddito.
+
+Equazione del Tasso. Il risultato più rilevante è il secondo ritardo del reddito ($-1.648$): una crescita del reddito al tempo $t-2$ si associa a una riduzione del tasso nel trimestre corrente, interpretabile come la risposta ritardata delle condizioni di credito al miglioramento del quadro macroeconomico. Il primo ritardo del tasso resta significativo ($+0.179$), confermando la persistenza. Il prezzo non risulta significativo ad alcun ritardo: il suo effetto, predominante nel VAR(1), viene riassorbito dalla struttura dinamica più ricca.
+
+Equazione del Prezzo. La dinamica resta guidata dalla propria inerzia (primo e terzo ritardo significativi), confermando la traiettoria largamente autonoma dei prezzi.
+
+```{r, fig.width=9, fig.height=6, fig.cap="Residui del modello VAR(3)."}
+res_var3 <- resid(fit_var3)
+plot.ts(res_var3, main = "Residui VAR(3)")
+```
+
+```{r}
+lb_test(res_var3)
+```
+
+Il VAR(3) è ora ben specificato per la media: il test di Ljung-Box non rileva più autocorrelazione seriale in alcuna equazione (p-value tutti $> 0.05$, contro il $0.0013$ del prezzo nel VAR(1)). Permane una moderata eteroschedasticità nell'equazione del prezzo (p $= 0.016$): si tratta di una limitazione comune ai modelli lineari per dati economici, che rende tecnicamente inaffidabili gli standard error di quell'equazione ma non inficia la validità complessiva delle stime. Si adotta quindi il VAR(3) come modello di riferimento per le analisi successive.
+
+## Diagnostica multivariata del VAR(3)
+
+```{r}
+normality.test(fit_var3)
+```
+
+```{r}
+serial.test(fit_var3, lags.pt = 16, type = "PT.asymptotic")
+serial.test(fit_var3, lags.bg = 16, type = "BG")
+```
+
+```{r}
+arch.test(fit_var3, lags.multi = 12)
+```
+
+- Normalità. Il test di Jarque-Bera multivariato rifiuta la normalità dei residui, per effetto sia di asimmetria sia di eccesso di curtosi. Il risultato è attribuibile alle osservazioni anomale legate alla crisi finanziaria e alla pandemia; non invalida le stime, ma suggerisce cautela nell'interpretazione degli intervalli di confidenza delle IRF.
+- Autocorrelazione multivariata. I test Portmanteau (p $= 0.120$) e Breusch-Godfrey (p $= 0.074$) concordano nel non rifiutare l'assenza di autocorrelazione seriale.
+- Eteroschedasticità multivariata. Il test ARCH multivariato non rifiuta l'omoschedasticità condizionale (p $= 0.53$): l'eteroschedasticità univariata del prezzo, localizzata in una sola equazione, non emerge a livello di sistema.
+
+## Analisi di causalità di Granger
+
+### Test di sistema
+
+Si verifica se i ritardi di ciascuna variabile aiutino a prevedere congiuntamente le altre.
+
+```{r}
+causality(fit_var3, cause = "Prezzo")
+causality(fit_var3, cause = "Reddito")
+causality(fit_var3, cause = "Tasso")
+```
+
+- Prezzo $\rightarrow$ sistema: Granger p $= 0.0005$. Si rifiuta $H_0$: i prezzi delle case hanno un forte potere predittivo sull'andamento congiunto di reddito e tasso.
+- Reddito $\rightarrow$ sistema: Granger p $= 0.053$, al limite della significatività al $5\%$: il reddito esercita un'influenza predittiva debole sul sistema.
+- Tasso $\rightarrow$ sistema: Granger p $= 0.60$. Non si rifiuta $H_0$: il tasso non anticipa le altre variabili. Tuttavia la sua causalità istantanea è elevata, così come quella del prezzo: gli shock si propagano quasi simultaneamente, mentre il tasso non ha potere predittivo dinamico sulle altre.
+
+### Test pairwise
+
+```{r}
+p <- 3
+grangertest(dati_diff[, "Tasso"]  ~ dati_diff[, "Prezzo"],  order = p)
+grangertest(dati_diff[, "Prezzo"] ~ dati_diff[, "Tasso"],   order = p)
+grangertest(dati_diff[, "Tasso"]  ~ dati_diff[, "Reddito"], order = p)
+grangertest(dati_diff[, "Reddito"]~ dati_diff[, "Tasso"],   order = p)
+```
+
+L'analisi a coppie chiarisce la direzione delle relazioni:
+
+- Prezzo $\rightarrow$ Tasso: p $= 0.0024$ (significativo), mentre Tasso $\rightarrow$ Prezzo non lo è (p $= 0.44$). La relazione è unidirezionale: la crescita dei prezzi delle case anticipa quella del tasso ipotecario, non viceversa.
+- Reddito $\rightarrow$ Tasso: p $= 0.068$, al limite ma non significativo al $5\%$; Tasso $\rightarrow$ Reddito non significativo (p $= 0.49$).
+
+### Sintesi economica
+
+Il quadro che emerge è nitido e internamente coerente. Il prezzo delle case è il motore dinamico del sistema: anticipa il tasso ipotecario e contribuisce a spiegare la dinamica congiunta delle altre variabili. Il reddito agisce come fondamentale di sfondo, con un'influenza debole e prevalentemente di lungo periodo (come già emerso dal VECM). Il tasso ipotecario è invece il terminale del sistema: non anticipa nulla in senso dinamico, ma è strettamente legato alle altre variabili in via contemporanea ed è l'unico a correggere gli squilibri di lungo periodo. La gerarchia Reddito → Prezzo → Tasso, ipotizzata su basi economiche, trova così piena conferma empirica.
+
+# Funzione di risposta all'impulso (IRF)
+
+Si analizzano gli effetti dinamici di uno shock tramite IRF ortogonalizzate (decomposizione di Cholesky), con l'ordinamento Reddito → Prezzo → Tasso. L'assunzione di identificazione è che uno shock al reddito possa influenzare contemporaneamente tutte le variabili, uno shock al prezzo possa influenzare prezzo e tasso ma non il reddito, e uno shock al tasso influenzi nell'immediato solo se stesso.
+
+```{r, fig.width=8, fig.height=6.5, fig.cap="Funzioni di risposta all'impulso ortogonalizzate del VAR(3) (ordine Reddito, Prezzo, Tasso)."}
+irf_chol <- irf(fit_var3, n.ahead = 12, boot = TRUE, ortho = TRUE, runs = 500)
+plot(irf_chol)
+```
+
+Coerentemente con l'analisi di Granger, le risposte confermano la gerarchia del sistema. Uno shock positivo al reddito genera risposte modeste e di breve durata sulle altre variabili. Uno shock ai prezzi ha l'effetto più persistente e si trasmette al tasso ipotecario con un profilo positivo, ribadendo il ruolo trainante del mercato immobiliare. Uno shock al tasso si esaurisce rapidamente e ha impatto limitato sulle altre variabili, confermandone la natura di variabile recettiva. La stabilità del VAR garantisce che tutte le risposte si riassorbano entro pochi trimestri.
+
+## Sensibilità all'ordinamento
+
+Data la correlazione contemporanea non trascurabile tra tasso e prezzo, si verifica la robustezza delle IRF invertendo l'ordine di Cholesky.
+
+```{r, fig.width=8, fig.height=6.5, fig.cap="IRF con ordinamento invertito (Tasso, Prezzo, Reddito): test di sensibilità."}
+dati_diff_inv <- dati_diff[, c("Tasso", "Prezzo", "Reddito")]
+fit_var3_inv <- vars::VAR(dati_diff_inv, p = 3, type = "const")
+irf_inv <- irf(fit_var3_inv, n.ahead = 12, boot = TRUE, ortho = TRUE, runs = 500)
+plot(irf_inv)
+```
+
+La direzione e la persistenza delle risposte non cambiano in modo sostanziale invertendo l'ordinamento: il modello è robusto rispetto alla scelta di identificazione. Si mantiene per l'analisi principale l'ordine Reddito → Prezzo → Tasso, che meglio riflette la gerarchia economica osservata.
+
+# Scomposizione della varianza dell'errore di previsione (FEVD)
+
+Come per le IRF, anche la FEVD dipende dall'ordinamento di Cholesky prescelto; i valori riportati si riferiscono all'ordine Reddito → Prezzo → Tasso.
+
+```{r, fig.width=9, fig.height=7, fig.cap="Decomposizione della varianza dell'errore di previsione del VAR(3)."}
+fevd_var <- fevd(fit_var3, n.ahead = 12)
+plot(fevd_var)
+```
+
+La FEVD a 12 trimestri quantifica quanta parte dell'incertezza di previsione di ciascuna variabile è imputabile agli shock propri rispetto a quelli delle altre:
+
+- Reddito: spiegato per il $95.8\%$ da shock propri. È la variabile più esogena del sistema, la cui incertezza futura è quasi interamente endogena.
+- Prezzo: spiegato per il $98.6\%$ da shock propri. Conferma la dinamica largamente autonoma del mercato immobiliare nel breve periodo.
+- Tasso: solo il $73.4\%$ dell'incertezza è imputabile a shock propri, mentre il $20.8\%$ proviene dai prezzi e il $5.8\%$ dal reddito. Il tasso ipotecario è di gran lunga la variabile più "permeabile" agli impulsi esterni.
+
+La FEVD avvalora pienamente la struttura gerarchica del sistema: reddito e prezzo sono guidati dalla propria dinamica interna, mentre il tasso ipotecario funge da ricettore degli impulsi che provengono dal mercato immobiliare e dai fondamentali di reddito.
+
+# Modelli a funzione di trasferimento (TFM)
+
+Si approfondisce ora la relazione dinamica tra le singole variabili e il tasso ipotecario con un approccio a funzione di trasferimento. In questo schema il tasso ipotecario è la variabile di output, mentre prezzo e reddito agiscono, separatamente, come variabili di input. Coerentemente con l'ordine di integrazione $I(1)$ delle serie, l'identificazione e la stima vengono condotte sulle differenze prime dei logaritmi.
+
+## Prezzo delle case come input
+
+### Identificazione
+
+```{r, fig.width=8, fig.height=6, fig.cap="ACF e PACF della differenza prima del log-prezzo."}
+par(mfcol = c(2, 1))
+acf(diff(l_prezzo),  main = "ACF diff(log Prezzo)")
+pacf(diff(l_prezzo), main = "PACF diff(log Prezzo)")
+par(mfcol = c(1, 1))
+```
+
+Dalla funzione di autocorrelazione globale della serie del log-prezzo delle case differenziata ha senso proporre un AR(1) o un AR(2).
+
+```{r}
+prova_ar1 <- Arima(diff(l_prezzo), order = c(1, 0, 0), include.mean = TRUE)
+prova_ar2 <- Arima(diff(l_prezzo), order = c(2, 0, 0), include.mean = TRUE)
+c(BIC_AR1 = stats::BIC(prova_ar1), BIC_AR2 = stats::BIC(prova_ar2))
+```
+
+La differenza del log-prezzo è ben descritta da un AR(1) (preferito dal BIC), che viene usato come filtro di prewhitening dell'input.
+
+### Cross-correlazione pre-sbiancata
+
+```{r, fig.width=8, fig.height=4.5, fig.cap="CCF tra residui pre-sbiancati: prezzo (input) e tasso (output)."}
+alfa_prezzo <- prova_ar1$residuals
+filtro_prezzo <- arima(diff(l_tasso), order = c(1, 0, 0), include.mean = TRUE,
+                       fixed = c(prova_ar1$coef[1], prova_ar1$coef[2]))
+beta_tasso <- filtro_prezzo$residuals
+ccf(beta_tasso, alfa_prezzo, lag.max = 10, main = "CCF pre-sbiancata (Prezzo, Tasso)")
+```
+
+La CCF mostra un picco al ritardo $0$ con un decadimento nei primi ritardi, suggerendo la struttura $b = 0$, $s = 2$, $r = 0$: l'impatto dei prezzi sul tasso è contemporaneo e si esaurisce in pochi trimestri.
+
+### Stima e diagnostica
+
+```{r}
+tfm_prezzo <- MTS::tfm1(diff(l_tasso), diff(l_prezzo), orderN = c(0, 0, 0), orderX = c(0, 2, 0))
+```
+
+```{r, fig.width=8, fig.height=4.5, fig.cap="CCF tra input e residui del primo modello a funzione di trasferimento."}
+res_tfm1 <- ts(tfm_prezzo$residuals, frequency = 4, start = c(1975, 2))
+ccf(alfa_prezzo, res_tfm1, main = "CCF(alfa, residui)")
+```
+
+```{r, fig.width=8, fig.height=6, fig.cap="ACF e PACF dei residui del primo modello: emerge una componente AR(1)."}
+par(mfcol = c(2, 1))
+acf(res_tfm1,  main = "ACF residui modello")
+pacf(res_tfm1, main = "PACF residui modello")
+par(mfcol = c(1, 1))
+```
+
+I residui mostrano autocorrelazione residua compatibile con un AR(1) nella componente di disturbo $\eta_t$: si arricchisce il modello con un AR(1).
+
+```{r}
+tfm_prezzo.1 <- MTS::tfm1(diff(l_tasso), diff(l_prezzo), orderN = c(1, 0, 0), orderX = c(0, 2, 0))
+res_tfm1b <- ts(tfm_prezzo.1$residuals, frequency = 4, start = c(1975, 2))
+Box.test(res_tfm1b, lag = 24, type = "Ljung")
+```
+
+```{r, fig.width=8, fig.height=8, fig.cap="Diagnostica dei residui del modello finale (input prezzo)."}
+par(mfcol = c(3, 1))
+ccf(alfa_prezzo, res_tfm1b, lag.max = 10, main = "CCF(alfa, residui finali)")
+acf(res_tfm1b,  main = "ACF residui finali")
+pacf(res_tfm1b, main = "PACF residui finali")
+par(mfcol = c(1, 1))
+```
+
+Il modello con componente di rumore AR(1) è validato dal test di Ljung-Box, che non rifiuta l'incorrelazione dei residui: la dinamica lineare è stata catturata correttamente.
+
+## Reddito reale come input
+
+### Identificazione
+
+```{r, fig.width=8, fig.height=6, fig.cap="ACF e PACF della differenza prima del log-reddito."}
+par(mfcol = c(2, 1))
+acf(diff(l_redd),  main = "ACF diff(log Reddito)")
+pacf(diff(l_redd), main = "PACF diff(log Reddito)")
+par(mfcol = c(1, 1))
+```
+
+Dalla funzione di autocorrelazione globale della serie del log-reddito differenziata ha senso proporre un MA(2) o un MA(3).
+
+```{r}
+prova_ma2 <- Arima(diff(l_redd), order = c(0, 0, 2), include.mean = TRUE)
+prova_ma3 <- Arima(diff(l_redd), order = c(0, 0, 3), include.mean = TRUE)
+c(BIC_MA2 = stats::BIC(prova_ma2), BIC_MA3 = stats::BIC(prova_ma3))
+```
+
+La differenza del log-reddito è ben descritta da un MA(3) (preferito dal BIC), che viene usato come filtro di prewhitening dell'input.
+
+```{r, fig.width=8, fig.height=4.5, fig.cap="CCF tra residui pre-sbiancati: reddito (input) e tasso (output)."}
+alfa_redd <- prova_ma3$residuals
+filtro_redd <- arima(diff(l_tasso), order = c(0, 0, 3), include.mean = TRUE,
+                     fixed = c(prova_ma3$coef[1], prova_ma3$coef[2],
+                               prova_ma3$coef[3], prova_ma3$coef[4]))
+beta_tasso2 <- filtro_redd$residuals
+ccf(beta_tasso2, alfa_redd, lag.max = 10, main = "CCF pre-sbiancata (Reddito, Tasso)")
+```
+
+La CCF suggerisce la struttura $b = 1$, $s = 1$, $r = 0$: l'effetto del reddito sul tasso si manifesta con un trimestre di ritardo.
+
+### Stima e diagnostica
+
+```{r}
+tfm_redd   <- MTS::tfm1(diff(l_tasso), diff(l_redd), orderN = c(0, 0, 0), orderX = c(0, 1, 1))
+tfm_redd.1 <- MTS::tfm1(diff(l_tasso), diff(l_redd), orderN = c(1, 0, 0), orderX = c(0, 1, 1))
+res_tfm2 <- ts(tfm_redd.1$residuals, frequency = 4, start = c(1975, 2))
+Box.test(res_tfm2, lag = 24, type = "Ljung")
+```
+
+```{r, fig.width=8, fig.height=8, fig.cap="Diagnostica dei residui del modello finale (input reddito)."}
+par(mfcol = c(3, 1))
+ccf(alfa_redd, res_tfm2, lag.max = 10, main = "CCF(alfa, residui finali)")
+acf(res_tfm2,  main = "ACF residui finali")
+pacf(res_tfm2, main = "PACF residui finali")
+par(mfcol = c(1, 1))
+```
+
+Anche in questo caso il modello con disturbo AR(1) supera il test di Ljung-Box (p $= 0.88$), confermando una specificazione adeguata. Entrambi i modelli a funzione di trasferimento ribadiscono il ruolo del tasso ipotecario come variabile di output che recepisce gli impulsi del mercato immobiliare (contemporaneo) e del reddito (ritardato).
+
+## Modello ARIMAX
+
+Si stima infine un modello ARIMAX sul tasso di crescita del tasso ipotecario, includendo come variabili esogene i tassi di crescita di prezzo e reddito; gli ordini ARIMA della componente di rumore sono selezionati automaticamente.
+
+```{r}
+dati_trasf <- diff(Log.serie) * 100   # tassi di crescita (%), ordine: Tasso, Prezzo, Reddito
+y_ax <- dati_trasf[, 1]
+X_ax <- dati_trasf[, c(2, 3)]
+fit_arimax <- auto.arima(y_ax, xreg = X_ax, seasonal = FALSE)
+summary(fit_arimax)
+```
+
+Il modello quantifica l'impatto contemporaneo delle esogene sul tasso e fornisce un benchmark a singola equazione che verrà confrontato, nella sezione successiva, con gli approcci multivariati.
+
+# Valutazione predittiva
+
+L'ultima fase sposta l'attenzione dall'analisi strutturale alla capacità previsiva, con l'obiettivo di stabilire quale approccio anticipi meglio la dinamica del tasso ipotecario, variabile su cui si concentra il confronto in quanto terminale endogeno del sistema. Si mettono a confronto modelli a crescente complessità informativa:
+
+- ARIMA univariato;
+- ARIMAX con esogene prezzo e reddito, nelle versioni *ex-post* (esogene note) ed *ex-ante* (esogene a loro volta previste con ARIMA ausiliari);
+- TFM, funzione di trasferimento con il prezzo come input;
+- VAR statico (ordine fisso $p=3$) e dinamico (ordine ri-selezionato ad ogni passo);
+- VECM, che incorpora la relazione di cointegrazione di lungo periodo.
+
+La metodologia adotta una finestra mobile con previsione a un passo ($h = 1$): ad ogni iterazione i modelli vengono ristimati e si prevede il trimestre successivo, simulando un contesto operativo realistico. Tutte le previsioni sono espresse in log-differenze percentuali. La precisione è misurata con MSE e MAE, e le differenze di accuratezza sono valutate con il test di Diebold-Mariano. L'insieme di verifica (2020 Q1 – 2025 Q4) è particolarmente impegnativo, poiché include lo shock pandemico e il brusco rialzo dei tassi del 2022-2023.
+
+```{r forecast-loop}
+stima_t <- window(dati_trasf, end = c(2019, 4))
+test_t  <- window(dati_trasf, start = c(2020, 1))
+n_total <- nrow(dati_trasf); n_test <- nrow(test_t); train_end <- n_total - n_test
+nomi_eso <- colnames(dati_trasf)[c(2, 3)]
+actual_tasso <- test_t[, 1]
+
+# Mappatura TFM -> ARIMAX (input = prezzo, rumore AR(1))
+AR_eq <- 1; I_eq <- 0; MA_eq <- 0
+
+pred_arima <- pred_ax_post <- pred_ax_ante <- numeric(n_test)
+pred_tfm   <- pred_varS    <- pred_varD    <- pred_vecm <- numeric(n_test)
+
+for (i in 1:n_test) {
+  ct     <- dati_trasf[i:(train_end + i - 1), ]
+  ct_lev <- window(Log.serie, start = time(Log.serie)[i],
+                   end = time(Log.serie)[train_end + i])
+
+  # Esogene: ex-ante (previste) ed ex-post (note)
+  pf_prezzo <- forecast(auto.arima(ct[, 2]), h = 1)$mean
+  pf_redd   <- forecast(auto.arima(ct[, 3]), h = 1)$mean
+  xfut_ante <- matrix(c(pf_prezzo, pf_redd), nrow = 1); colnames(xfut_ante) <- nomi_eso
+  xfut_post <- matrix(dati_trasf[train_end + i, c(2, 3)], nrow = 1); colnames(xfut_post) <- nomi_eso
+
+  # 1. ARIMA univariato
+  pred_arima[i] <- forecast(auto.arima(ct[, 1]), h = 1)$mean
+
+  # 2. ARIMAX (ex-ante ed ex-post)
+  fax <- auto.arima(ct[, 1], xreg = ct[, c(2, 3)])
+  pred_ax_ante[i] <- forecast(fax, xreg = xfut_ante, h = 1)$mean
+  pred_ax_post[i] <- forecast(fax, xreg = xfut_post, h = 1)$mean
+
+  # 3. TFM (input = prezzo)
+  ftfm <- forecast::Arima(ct[, 1], order = c(AR_eq, I_eq, MA_eq),
+                          xreg = ct[, 2], include.mean = TRUE)
+  pred_tfm[i] <- as.numeric(forecast(ftfm, h = 1, xreg = xfut_post[, 1])$mean)
+
+  # 4. VAR statico (p = 3)
+  pred_varS[i] <- predict(vars::VAR(ct, p = 3, type = "const"),
+                          n.ahead = 1)$fcst$Tasso[1, 1]
+
+  # 5. VAR dinamico (p ri-selezionato con SC)
+  Kk <- vars::VARselect(ct, lag.max = 8, type = "const")$selection["SC(n)"]
+  if (is.na(Kk) || Kk < 1) Kk <- 1
+  pred_varD[i] <- predict(vars::VAR(ct, p = Kk, type = "const"),
+                          n.ahead = 1)$fcst$Tasso[1, 1]
+
+  # 6. VECM (r = 1, ecdet = trend)
+  jo <- urca::ca.jo(ct_lev, type = "trace", ecdet = "trend", K = 2, spec = "longrun")
+  fc <- predict(vars::vec2var(jo, r = 1), n.ahead = 1)
+  pred_vecm[i] <- (fc$fcst$Tasso[1, 1] - tail(ct_lev[, 1], 1)) * 100
+}
+```
+
+## Valori stimati nell'insieme di stima
+
+Prima di valutare la capacità predittiva fuori campione, si verifica la bontà di adattamento dei modelli all'interno dell'insieme di stima. Ciascun modello viene ristimato una sola volta sull'intero campione 1975-2019 e i valori stimati, riportati in livelli, sono confrontati con la serie osservata (dal 2010 per maggiore leggibilità).
+
+```{r, fig.width=9, fig.height=7, fig.cap="Bontà di adattamento nell'insieme di stima: serie osservata (nero) e valori stimati (colore) per ciascun modello."}
+# Ri-stima in-sample sull'intero insieme di stima
+fit_arima_in  <- auto.arima(stima_t[, 1])
+fit_arimax_in <- auto.arima(stima_t[, 1], xreg = stima_t[, c(2, 3)])
+fit_tfm_in    <- forecast::Arima(stima_t[, 1], order = c(AR_eq, I_eq, MA_eq),
+                                 xreg = stima_t[, 2])
+fit_var_in    <- vars::VAR(stima_t, p = 3, type = "const")
+jo_in         <- ca.jo(stima, type = "trace", ecdet = "trend", K = 2, spec = "longrun")
+fit_vecm_in   <- vars::vec2var(jo_in, r = 1)
+
+serlev <- as.numeric(Serie[, 1]); tt <- as.numeric(time(Serie)); n_in <- nrow(stima_t)
+
+# ARIMA/ARIMAX/TFM e VAR: livello stimato = livello_{t-1} * exp(crescita_stimata / 100)
+mk <- function(idx, fitvec, nome)
+  data.frame(Tempo = as.Date(zoo::as.yearmon(tt[idx + 1])), Modello = nome,
+             Osservato = serlev[idx + 1], Stimato = serlev[idx] * exp(fitvec / 100))
+
+d_in <- rbind(
+  mk(1:n_in, as.numeric(fitted(fit_arima_in)),  "ARIMA"),
+  mk(1:n_in, as.numeric(fitted(fit_arimax_in)), "ARIMAX"),
+  mk(1:n_in, as.numeric(fitted(fit_tfm_in)),    "TFM"),
+  mk(3:n_in, as.numeric(fitted(fit_var_in)[, "Tasso"]), "VAR"),
+  # VECM: vec2var restituisce direttamente i log-livelli stimati (righe 3..180)
+  data.frame(Tempo = as.Date(zoo::as.yearmon(tt[3:nrow(stima)])), Modello = "VECM",
+             Osservato = serlev[3:nrow(stima)],
+             Stimato = exp(as.numeric(fitted(fit_vecm_in)[, 1])))
+)
+d_in <- d_in[d_in$Tempo >= as.Date("2010-01-01"), ]
+d_in$Modello <- factor(d_in$Modello, levels = c("ARIMA", "ARIMAX", "TFM", "VAR", "VECM"))
+
+ggplot(d_in, aes(Tempo)) +
+  geom_line(aes(y = Osservato), color = "black", linewidth = 0.5) +
+  geom_line(aes(y = Stimato, color = Modello), linewidth = 0.5) +
+  facet_wrap(~ Modello, ncol = 2) +
+  scale_color_manual(values = c(ARIMA = "blue", ARIMAX = "red", TFM = "darkgreen",
+                                VAR = "gold3", VECM = "brown"), guide = "none") +
+  labs(x = "Trimestre", y = "Tasso ipotecario (%)",
+       title = "Bontà di adattamento nell'insieme di stima (dal 2010)") +
+  theme_minimal()
+```
+
+Tutti i modelli replicano fedelmente la dinamica storica del tasso ipotecario, a conferma di un buon adattamento all'interno del campione: le differenze sono minime e la reale capacità discriminante emerge solo nella previsione fuori campione. Si noti come il VAR, disponendo del maggior numero di parametri, tenda all'aderenza più stretta ai dati osservati: una vicinanza che, fuori dal campione di stima, può tradursi in un rischio di sovradattamento.
+
+## Confronto grafico delle previsioni
+
+Per una lettura immediata si ricostruiscono i livelli del tasso ipotecario a partire dalle previsioni dei tassi di crescita: coerentemente con la logica a finestra mobile $h = 1$, il livello previsto a ogni trimestre si ottiene applicando il tasso di crescita previsto all'ultimo livello effettivamente osservato.
+
+```{r, fig.width=9, fig.height=5, fig.cap="Previsioni a un passo del tasso ipotecario in livelli: storico, valori osservati e previsioni dei modelli nell'insieme di verifica."}
+tempo_test <- as.Date(zoo::as.yearmon(time(test_t)))
+
+# Ricostruzione dei livelli: livello_t = livello_osservato_{t-1} * exp(crescita_t / 100)
+prev_lev <- as.numeric(Serie[(train_end + 1):(train_end + n_test), 1])
+to_lev   <- function(p) prev_lev * exp(p / 100)
+
+df_fore <- data.frame(
+  Tempo  = tempo_test,
+  Reale  = as.numeric(Serie[(train_end + 2):(train_end + n_test + 1), 1]),
+  ARIMA  = to_lev(pred_arima),
+  ARIMAX = to_lev(pred_ax_ante),
+  TFM    = to_lev(pred_tfm),
+  VAR    = to_lev(pred_varD),
+  VECM   = to_lev(pred_vecm)
+)
+
+# Storico: ultimi 40 trimestri dell'insieme di stima
+hist_idx <- (train_end - 38):(train_end + 1)
+df_hist  <- data.frame(
+  Tempo   = as.Date(zoo::as.yearmon(time(Serie)[hist_idx])),
+  Modello = "Storico",
+  Livello = as.numeric(Serie[hist_idx, 1])
+)
+df_long <- tidyr::pivot_longer(df_fore, cols = -Tempo,
+                               names_to = "Modello", values_to = "Livello")
+df_all  <- rbind(df_hist[, c("Tempo", "Modello", "Livello")],
+                 as.data.frame(df_long)[, c("Tempo", "Modello", "Livello")])
+
+ggplot(df_all, aes(Tempo, Livello, color = Modello)) +
+  geom_line(linewidth = 0.7) +
+  geom_vline(xintercept = as.numeric(tempo_test[1]),
+             linetype = "dotted", color = "gray40") +
+  scale_color_manual(values = c(Storico = "black", Reale = "black",
+                                ARIMA = "blue", ARIMAX = "red", TFM = "darkgreen",
+                                VAR = "gold3", VECM = "brown")) +
+  labs(x = "Trimestre", y = "Tasso ipotecario (%)",
+       title = "Previsioni in livelli (h = 1)", color = "Serie") +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+Il grafico in livelli mostra la capacità dei modelli di seguire la dinamica del tasso ipotecario nell'insieme di verifica, che comprende la brusca risalita del 2022-2023. Le traiettorie di VECM e VAR aderiscono più da vicino alla serie osservata, mentre i modelli a singola equazione (ARIMA, ARIMAX, TFM) inseguono con maggiore ritardo i punti di svolta, in linea con la gerarchia di accuratezza emersa dalle metriche.
+
+Il grafico seguente riporta invece il confronto sui tassi di crescita effettivamente previsti a un passo, che evidenzia il tracciamento della volatilità trimestrale.
+
+```{r, fig.width=9, fig.height=5, fig.cap="Previsioni a un passo del tasso di crescita del tasso ipotecario (insieme di verifica)."}
+plot(tempo_test, actual_tasso, type = "b", pch = 16, lwd = 2,
+     xlab = "Trimestre", ylab = "Tasso di crescita del tasso ipotecario (%)",
+     main = "Osservato vs previsto (h = 1)")
+lines(tempo_test, pred_arima, col = "blue")
+lines(tempo_test, pred_ax_ante, col = "red")
+lines(tempo_test, pred_varD, col = "gold3")
+lines(tempo_test, pred_vecm, col = "brown", lwd = 2)
+legend("topleft", bty = "n", cex = 0.8,
+       legend = c("Osservato", "ARIMA", "ARIMAX ex-ante", "VAR dinamico", "VECM"),
+       col = c("black", "blue", "red", "gold3", "brown"),
+       lty = 1, lwd = c(2, 1, 1, 1, 2))
+```
+
+## Distribuzione degli errori
+
+```{r, fig.width=9, fig.height=6, fig.cap="Distribuzione approssimata degli errori di previsione per modello."}
+mods <- list(ARIMA = pred_arima, "ARIMAX ex-post" = pred_ax_post,
+             "ARIMAX ex-ante" = pred_ax_ante, TFM = pred_tfm,
+             "VAR statico" = pred_varS, "VAR dinamico" = pred_varD, VECM = pred_vecm)
+errs <- lapply(mods, function(p) actual_tasso - p)
+par(mfrow = c(3, 3))
+for (nm in names(errs)) plot(density(errs[[nm]]), main = nm)
+par(mfrow = c(1, 1))
+```
+
+## Metriche di accuratezza
+
+```{r, echo=FALSE}
+metriche <- data.frame(
+  MSE = sapply(mods, function(p) mse(actual_tasso, p)),
+  MAE = sapply(mods, function(p) mae(actual_tasso, p)),
+  `Dev.Std errore` = sapply(errs, sd),
+  `Mediana |err|`  = sapply(errs, function(e) median(abs(e))),
+  check.names = FALSE
+)
+kable(round(metriche[order(metriche$MSE), ], 3),
+      caption = "Metriche di errore di previsione (ordinate per MSE crescente).")
+```
+
+Confrontando tra loro i modelli:
+
+- I due modelli multivariati, VAR statico e VECM, dominano la graduatoria e risultano sostanzialmente equivalenti: il VAR statico registra il MSE più basso, mentre il VECM ottiene il MAE più basso. La buona prestazione del VECM è coerente con la struttura del sistema: il tasso ipotecario è l'unica variabile che corregge gli squilibri di lungo periodo (coefficiente $\alpha$ significativo), perciò incorporare esplicitamente la relazione di cointegrazione fornisce un'informazione genuinamente utile a prevederne la dinamica.
+- L'ARIMA univariato si colloca in posizione intermedia, mentre gli approcci a singola equazione con esogene (ARIMAX e TFM) ottengono le performance peggiori: la necessità di prevedere prezzo e reddito introduce rumore senza l'ancoraggio di lungo periodo che invece i modelli multivariati sfruttano.
+
+## Test di Diebold-Mariano
+
+```{r, echo=FALSE}
+nm <- names(errs)
+dm_mat <- matrix(NA, length(nm), length(nm), dimnames = list(nm, nm))
+for (i in seq_along(nm)) for (j in seq_along(nm)) if (i != j)
+  dm_mat[i, j] <- tryCatch(
+    forecast::dm.test(errs[[i]], errs[[j]], h = 1, alternative = "less")$p.value,
+    error = function(e) NA)
+options(knitr.kable.NA = '-')
+kable(round(dm_mat, 3),
+      caption = "p-value del test di Diebold-Mariano (H1: il modello in riga è più accurato di quello in colonna).")
+```
+
+Il test di Diebold-Mariano non rileva differenze statisticamente significative al $5\%$ tra il VECM e gli altri modelli. L'evidenza più favorevole al VECM riguarda il confronto con il VAR dinamico (p $\approx 0.08$), comunque solo debolmente significativa; rispetto al VAR statico e all'ARIMA le differenze sono nettamente non significative (p $\approx 0.56$ e p $\approx 0.16$). Il vantaggio del VECM in termini di MSE e MAE puntuali sugli approcci a singola equazione (ARIMAX, TFM) non raggiunge dunque la significatività statistica su un campione di verifica breve (24 trimestri) e segnato da shock di forte ampiezza. Se ne ricava che i modelli multivariati e l'ARIMA univariato formano un nucleo statisticamente equivalente, all'interno del quale il VECM resta una scelta solida perché sfrutta esplicitamente la natura endogena del tasso ipotecario.
+
+# Conclusioni
+
+Lo studio ha analizzato le dinamiche tra tasso ipotecario, prezzi delle case e reddito reale negli Stati Uniti su dati trimestrali 1975-2025, delineando un sistema con forti interdipendenze e una chiara gerarchia interna.
+
+L'analisi di radice unitaria ha mostrato che le tre serie sono $I(1)$, con il tasso ipotecario configurabile come random walk puro e il reddito compatibile con un random walk con drift. La procedura di Johansen ha individuato una relazione di cointegrazione, confermata da Engle-Granger e DOLS, in cui il tasso ipotecario è l'unica variabile che corregge gli squilibri di lungo periodo. L'analisi VAR, di causalità di Granger, delle IRF e della FEVD ha tracciato una mappa coerente della trasmissione degli impulsi: il prezzo delle case è il motore dinamico che anticipa il tasso, il reddito è il fondamentale di sfondo, e il tasso ipotecario è il terminale recettivo del sistema, fortemente esposto agli shock provenienti dal mercato immobiliare.
+
+Sul piano predittivo, il confronto a finestra mobile ha individuato nei modelli multivariati — VAR statico e VECM, sostanzialmente equivalenti tra loro — gli strumenti più accurati nel prevedere il tasso ipotecario, migliori in termini di MSE e MAE rispetto agli approcci a singola equazione; il test di Diebold-Mariano, su un campione di verifica breve e segnato da shock di forte ampiezza, non assegna tuttavia a tali differenze una significatività statistica al $5\%$. La competitività del VECM riflette comunque la struttura economica del sistema: poiché il tasso è la variabile che si riallinea all'equilibrio di lungo periodo, il modello che codifica esplicitamente tale meccanismo di correzione dell'errore offre un solido bilanciamento tra rigore teorico e accuratezza operativa. In sintesi, l'integrazione della relazione di cointegrazione si rivela preziosa per anticipare la dinamica della variabile più endogena del sistema finanziario-immobiliare analizzato.
+
+\newpage
+
+# Appendice {.unnumbered}
+
+## Uso dell'Intelligenza Artificiale {.unnumbered}
+
+L'intelligenza artificiale è stata utilizzata come supporto per la validazione dell'interpretazione economica delle serie e dei risultati; la correzione di refusi grammaticali e sintattici nei commenti; il debugging e la revisione finale.
